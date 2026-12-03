@@ -76,8 +76,8 @@ def process_document(document, search_term=None):
         # Menghitung frekuensi setiap kata
         frequency = Counter(words)
 
-        # Mengambil 10 kata paling sering muncul
-        result["word_frequency"] = dict(frequency.most_common(10))
+        # Kirim frekuensi lengkap agar agregasi di Master akurat.
+        result["word_frequency"] = dict(frequency)
 
         # Mencari kata tertentu
         if search_term:

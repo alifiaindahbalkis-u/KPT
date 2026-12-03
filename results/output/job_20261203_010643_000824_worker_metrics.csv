@@ -1,0 +1,2 @@
+﻿worker_id,assigned_tasks,completed_tasks,average_cpu_percent,peak_cpu_percent,average_memory_percent,peak_memory_percent,throughput_tasks_per_second
+WORKER-piaaaaa,1000,1000,11.128095238095236,92.6,87.21666666666675,90.5,211.30762908457334

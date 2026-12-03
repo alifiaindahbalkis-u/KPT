@@ -3,6 +3,7 @@ import socket
 import threading
 import time
 import queue
+from datetime import datetime, timezone
 
 from common.config import (
     MASTER_HOST,
@@ -21,6 +22,7 @@ from common.config import (
 
 from common.protocol import send_message, receive_message
 from master.task_manager import create_task_queue
+from master.evaluation import persist_job_report
 
 
 # ==========================================
@@ -43,7 +45,22 @@ task_retries = {}
 
 completion_announced = False
 job_state = "waiting_workers"
+search_term = DEFAULT_SEARCH_TERM
 
+# ==========================================
+# JOB PERFORMANCE METRICS
+# ==========================================
+
+job_start_time = None
+job_end_time = None
+job_started_at = None
+load_balancing_mode = "dynamic"
+
+# Jumlah hasil valid yang diterima dari setiap Worker.
+worker_completed_counts = {}
+worker_metrics = {}
+recovery_started_at = {}
+recovery_times = []
 
 # ==========================================
 # WORKER METRICS
@@ -82,6 +99,17 @@ def update_worker_metrics(worker_id, message):
                 0, min(100, float(memory_percent))
             )
 
+        metric_record = worker_metrics.setdefault(worker_id, {
+            "assigned_tasks": 0,
+            "completed_tasks": 0,
+            "cpu_samples": [],
+            "memory_samples": [],
+        })
+        if cpu_percent is not None:
+            metric_record["cpu_samples"].append(worker["cpu_percent"])
+        if memory_percent is not None:
+            metric_record["memory_samples"].append(worker["memory_percent"])
+
         # Menghitung kecepatan pemrosesan batch terakhir.
         duration = message.get("last_batch_duration", 0)
         batch_count = message.get("last_batch_count", 0)
@@ -118,6 +146,9 @@ def calculate_batch_size(worker_id):
     Menentukan ukuran batch berdasarkan kapasitas Worker:
     jumlah proses, CPU, RAM, dan throughput.
     """
+
+    if load_balancing_mode == "static":
+        return DEFAULT_BATCH_SIZE
 
     with workers_lock:
 
@@ -207,6 +238,16 @@ def assign_tasks(worker_id, batch_size):
 
             assigned.append(task)
 
+    if assigned:
+        with workers_lock:
+            metric_record = worker_metrics.setdefault(worker_id, {
+                "assigned_tasks": 0,
+                "completed_tasks": 0,
+                "cpu_samples": [],
+                "memory_samples": [],
+            })
+            metric_record["assigned_tasks"] += len(assigned)
+
     return assigned
 
 
@@ -242,6 +283,7 @@ def requeue_worker_tasks(worker_id):
 
             task_queue.put(assignment["task"])
             in_flight.pop(task_id, None)
+            recovery_started_at.setdefault(task_id, time.perf_counter())
 
             returned_count += 1
 
@@ -253,9 +295,16 @@ def requeue_worker_tasks(worker_id):
 # ==========================================
 
 def master_console():
+    global task_queue, total_tasks
     global job_state
+    global job_start_time, job_end_time, job_started_at
+    global worker_completed_counts, load_balancing_mode
+    global search_term
 
-    print("Perintah master: list | start | new | close")
+    print(
+        "Perintah master: list | start [dynamic|static] | "
+        "search KATA | simulate-failure WORKER-ID | new | close"
+    )
 
     while True:
         try:
@@ -287,7 +336,12 @@ def master_console():
             ):
                 print("Target terpenuhi. Ketik 'start' untuk menjalankan tugas.")
 
-        elif action == "start" and len(command) == 1:
+        elif action == "start" and len(command) in (1, 2):
+            requested_mode = command[1].lower() if len(command) == 2 else "dynamic"
+            if requested_mode not in ("dynamic", "static"):
+                print("Mode harus 'dynamic' atau 'static'.")
+                continue
+
             with workers_lock:
                 worker_count = len(connected_workers)
 
@@ -304,9 +358,65 @@ def master_console():
                     )
                 else:
                     job_state = "running"
-                    message = "Pemrosesan dimulai atas perintah Master."
+                    load_balancing_mode = requested_mode
+                    job_start_time = time.perf_counter()
+                    job_end_time = None
+                    job_started_at = datetime.now(timezone.utc)
+
+                    # Siapkan penghitung hasil untuk setiap Worker.
+                    worker_completed_counts = {
+                        wid: 0 for wid in connected_workers
+                    }
+
+                    message = (
+                        f"Pemrosesan dimulai dengan mode {load_balancing_mode}."
+                    )
 
             print(message)
+
+        elif action == "search" and len(command) == 2:
+            requested_search_term = command[1]
+            with workers_lock:
+                current_state = job_state
+
+            if current_state not in ("waiting_workers", "ready"):
+                print(
+                    "Kata pencarian hanya bisa diubah sebelum job dimulai. "
+                    "Jika job selesai, ketik 'new' terlebih dahulu."
+                )
+                continue
+
+            next_task_queue, next_total_tasks = create_task_queue(
+                limit=1000,
+                search_term=requested_search_term,
+            )
+            with task_lock:
+                task_queue = next_task_queue
+                total_tasks = next_total_tasks
+                search_term = requested_search_term
+
+            print(f"Kata pencarian job ini: '{search_term}'.")
+
+        elif action == "simulate-failure" and len(command) == 2:
+            worker_id = command[1]
+            with workers_lock:
+                worker = connected_workers.get(worker_id)
+                connection = worker["connection"] if worker else None
+
+            if connection is None:
+                print(f"Worker tidak ditemukan: {worker_id}")
+                continue
+
+            print(
+                f"[SIMULASI] Memutus koneksi {worker_id}; "
+                "tugas yang belum selesai akan dimasukkan kembali."
+            )
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError as error:
+                print(f"Koneksi sudah terputus: {error}")
+            finally:
+                connection.close()
 
         elif action == "new" and len(command) == 1:
             with workers_lock:
@@ -335,7 +445,8 @@ def master_console():
         else:
             print(
                 "Perintah tidak dikenal. Gunakan: "
-                "list | start | new | close"
+                "list | start [dynamic|static] | "
+                "search KATA | simulate-failure WORKER-ID | new | close"
             )
 
 
@@ -345,8 +456,15 @@ def start_new_job():
     global completed_count
     global completion_announced
     global job_state
+    global job_start_time, job_end_time, job_started_at
+    global worker_completed_counts, worker_metrics
+    global recovery_started_at, recovery_times
+    global search_term
 
-    next_task_queue, next_total_tasks = create_task_queue(limit=1000)
+    next_task_queue, next_total_tasks = create_task_queue(
+        limit=1000,
+        search_term=search_term,
+    )
 
     with task_lock:
         task_queue = next_task_queue
@@ -356,9 +474,16 @@ def start_new_job():
         completed_task_ids.clear()
         in_flight.clear()
         task_retries.clear()
+        recovery_started_at.clear()
+        recovery_times.clear()
+        worker_completed_counts = {}
         completion_announced = False
+        job_start_time = None
+        job_end_time = None
+        job_started_at = None
 
     with workers_lock:
+        worker_metrics = {}
         worker_count = len(connected_workers)
         if worker_count >= MIN_WORKERS:
             job_state = "ready"
@@ -373,6 +498,49 @@ def start_new_job():
             f"Menunggu Worker: {worker_count}/{MIN_WORKERS} "
             "sebelum job baru dapat dimulai."
         )
+
+
+def finalize_job():
+    global job_end_time
+
+    if job_end_time is None:
+        job_end_time = time.perf_counter()
+
+    ended_at = datetime.now(timezone.utc)
+    duration = max(0, job_end_time - job_start_time) if job_start_time else 0
+
+    with task_lock:
+        job_results = list(results)
+        recovery_events = [dict(event) for event in recovery_times]
+        completed_counts = dict(worker_completed_counts)
+
+    with workers_lock:
+        metric_snapshot = {
+            worker_id: {
+                **metrics,
+                "completed_tasks": completed_counts.get(worker_id, 0),
+                "cpu_samples": list(metrics["cpu_samples"]),
+                "memory_samples": list(metrics["memory_samples"]),
+            }
+            for worker_id, metrics in worker_metrics.items()
+        }
+
+    try:
+        summary_path, graph_path = persist_job_report(
+            job_results,
+            metric_snapshot,
+            job_started_at,
+            ended_at,
+            duration,
+            load_balancing_mode,
+            recovery_events,
+        )
+    except (ImportError, OSError) as error:
+        print(f"[REPORT ERROR] Gagal menyimpan laporan evaluasi: {error}")
+        return
+
+    print(f"[REPORT] JSON/CSV tersimpan: {summary_path}")
+    print(f"[REPORT] Grafik tersimpan: {graph_path}")
 
 
 def get_master_ipv4_addresses():
@@ -469,6 +637,12 @@ def handle_worker(connection, address):
                 "throughput": 0,
                 "assigned_tasks": set(),
             }
+            worker_metrics.setdefault(worker_id, {
+                "assigned_tasks": 0,
+                "completed_tasks": 0,
+                "cpu_samples": [],
+                "memory_samples": [],
+            })
 
             worker_count = len(connected_workers)
             target_reached_now = (
@@ -509,7 +683,6 @@ def handle_worker(connection, address):
                 update_worker_metrics(worker_id, message)
 
                 with workers_lock:
-                    worker_count = len(connected_workers)
                     current_state = job_state
 
                 if current_state == "shutting_down":
@@ -524,10 +697,7 @@ def handle_worker(connection, address):
                     })
                     continue
 
-                if (
-                    worker_count < MIN_WORKERS
-                    or current_state == "waiting_workers"
-                ):
+                if current_state == "waiting_workers":
 
                     send_message(connection, {
                         "type": "wait_workers",
@@ -674,6 +844,16 @@ def handle_worker(connection, address):
                         results.append(result)
                         completed_count += 1
                         accepted_count += 1
+                        worker_completed_counts[worker_id] = (
+                            worker_completed_counts.get(worker_id, 0) + 1)
+                        recovery_started = recovery_started_at.pop(task_id, None)
+                        if recovery_started is not None and status != "failed":
+                            recovery_times.append({
+                                "task_id": task_id,
+                                "duration_seconds": (
+                                    time.perf_counter() - recovery_started
+                                ),
+                            })
 
                     current_completed = completed_count
 
@@ -702,6 +882,14 @@ def handle_worker(connection, address):
 
                             if task_id:
                                 worker["assigned_tasks"].discard(task_id)
+                    if accepted_count:
+                        metric_record = worker_metrics.setdefault(worker_id, {
+                            "assigned_tasks": 0,
+                            "completed_tasks": 0,
+                            "cpu_samples": [],
+                            "memory_samples": [],
+                        })
+                        metric_record["completed_tasks"] += accepted_count
 
                 print(
                     f"[RESULT] {worker_id} mengirim "
@@ -721,6 +909,7 @@ def handle_worker(connection, address):
                 })
 
                 if announce_completion:
+                    finalize_job()
 
                     print("\n===================================")
                     print("SELURUH TUGAS BERHASIL DIPROSES")
@@ -788,10 +977,20 @@ def start_master(worker_target=None):
     global completed_count
     global completion_announced
     global job_state
+    global job_start_time, job_end_time, job_started_at
+    global worker_metrics, recovery_started_at, recovery_times
+    global search_term
 
     completed_count = 0
     completion_announced = False
     job_state = "waiting_workers"
+    job_start_time = None
+    job_end_time = None
+    job_started_at = None
+    search_term = DEFAULT_SEARCH_TERM
+    worker_metrics = {}
+    recovery_started_at = {}
+    recovery_times = []
 
     results.clear()
     completed_task_ids.clear()
@@ -819,10 +1018,13 @@ def start_master(worker_target=None):
     print(f"Metadata: {METADATA_FILE}")
     print(
         "Proses: analisis kata, frekuensi 10 kata teratas, "
-        f"dan pencarian '{DEFAULT_SEARCH_TERM}'."
+        f"dan pencarian '{search_term}'."
     )
 
-    task_queue, total_tasks = create_task_queue(limit=1000)
+    task_queue, total_tasks = create_task_queue(
+        limit=1000,
+        search_term=search_term,
+    )
 
     if worker_target is None:
         worker_target = choose_worker_target()

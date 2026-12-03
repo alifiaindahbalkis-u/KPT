@@ -5,7 +5,7 @@ import queue
 from common.config import METADATA_FILE, DEFAULT_SEARCH_TERM
 
 
-def create_task_queue(limit=1000):
+def create_task_queue(limit=1000, search_term=DEFAULT_SEARCH_TERM):
     """
     Membaca metadata dokumen dan memasukkannya
     ke dalam antrean tugas Master.
@@ -30,7 +30,7 @@ def create_task_queue(limit=1000):
                 "document_id": document["document_id"],
                 "filename": document["filename"],
                 "category": document["category"],
-                "search_term": DEFAULT_SEARCH_TERM
+                "search_term": search_term
             }
 
             task_queue.put(task)
